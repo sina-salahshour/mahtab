@@ -1,0 +1,137 @@
+import http from "std:http"
+import reflect from "std:reflect"
+
+export struct Controller { prefix: String, tags: Vector<String> }
+export struct Route { method: String, path: String, status: Number, errors: Vector<Number> }
+export struct Binding { source: String, name: String }
+export struct Guard { check: Unknown }
+export struct Interceptor { around: Unknown }
+export struct Example { value: Unknown }
+
+export struct ResponseName { name: String }
+export struct ResponseHide { }
+export struct Render { name: String }
+
+## A request failure whose message can be returned to the caller.
+export struct HttpError { status: Number, message: String }
+
+impl Error for HttpError {
+    fn message(self) -> String { self.message }
+}
+
+export struct ConfigurationError { message: String }
+
+impl Error for ConfigurationError {
+    fn message(self) -> String { self.message }
+}
+
+export fn invalid(message: String) -> Never {
+    throw ConfigurationError { message: message }
+}
+
+export fn problem(status: Number, message: String) -> HttpError {
+    if status < 400 | status > 599 | status != status // 1 {
+        invalid("An HTTP error status must be a whole number between 400 and 599")
+    }
+    HttpError { status: status, message: message }
+}
+
+export fn error_reply(status: Number, message: String) -> http.Reply {
+    let body: Map<String, Unknown> = [:]
+    body["status"] = status
+    body["message"] = message
+    http.Reply.json(body, status: status)
+}
+
+export fn named(ref: reflect.TypeRef) -> Unknown {
+    match ref {
+        reflect.TypeRef.Named { type: t, args: _ } => { t }
+        _ => { none }
+    }
+}
+
+export fn optional(ref: reflect.TypeRef) -> Bool { named(ref) == Option }
+
+export fn optional_value(ref: reflect.TypeRef) -> reflect.TypeRef {
+    match ref {
+        reflect.TypeRef.Named { type: t, args: args } if t == Option & args.len() > 0 => {
+            args[0]
+        }
+        _ => { reflect.TypeRef.Unknown }
+    }
+}
+
+export fn response_type(ref: reflect.TypeRef) -> reflect.TypeRef {
+    match ref {
+        reflect.TypeRef.Named { type: t, args: args } if t == Promise & args.len() > 0 => {
+            args[0]
+        }
+        _ => { ref }
+    }
+}
+
+export struct Constraint { keyword: String, limit: Number }
+
+fn check_constraint(rule: Constraint, value: Unknown, name: String) -> Unknown {
+    match value {
+        none => { return none }
+        some(item) => { return some(check_constraint(rule, item, name)) }
+        _ => { }
+    }
+    let kind = reflect.type_of(value)
+    if rule.keyword == "minLength" | rule.keyword == "maxLength" {
+        if kind != String { throw problem(400, name + " must be a string") }
+        if rule.keyword == "minLength" & value.len() < rule.limit {
+            throw problem(400, name + " must contain at least " + rule.limit + " characters")
+        }
+        if rule.keyword == "maxLength" & value.len() > rule.limit {
+            throw problem(400, name + " must contain at most " + rule.limit + " characters")
+        }
+    } else {
+        if kind != Number { throw problem(400, name + " must be a number") }
+        if rule.keyword == "minimum" & value < rule.limit {
+            throw problem(400, name + " must be at least " + rule.limit)
+        }
+        if rule.keyword == "maximum" & value > rule.limit {
+            throw problem(400, name + " must be at most " + rule.limit)
+        }
+    }
+    value
+}
+
+impl reflect.WrapParam for Constraint {
+    fn transform(self, value: Unknown, info: reflect.ParamInfo) -> Unknown {
+        check_constraint(self, value, info.name)
+    }
+}
+
+impl reflect.WrapField for Constraint {
+    fn set(self, value: Unknown, info: reflect.FieldInfo) -> Unknown {
+        check_constraint(self, value, info.name)
+    }
+}
+
+export struct Pipe { transform: Unknown }
+
+impl reflect.WrapParam for Pipe {
+    fn transform(self, value: Unknown, info: reflect.ParamInfo) -> Unknown {
+        reflect.call(self.transform, [value])
+    }
+}
+
+impl reflect.WrapField for Pipe {
+    fn set(self, value: Unknown, info: reflect.FieldInfo) -> Unknown {
+        reflect.call(self.transform, [value])
+    }
+}
+
+export struct Validation { check: Unknown }
+
+impl reflect.WrapStruct for Validation {
+    fn construct(self, value: Unknown, info: reflect.TypeInfo) -> Unknown {
+        if reflect.call(self.check, [value]) != true {
+            throw problem(400, "Invalid " + info.type)
+        }
+        value
+    }
+}

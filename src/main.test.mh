@@ -1,0 +1,68 @@
+import "std:test"
+import http from "std:http"
+import json from "std:json"
+import socket from "std:socket"
+import demo from "./demo"
+
+test "notes API serves live HTTP and generated documentation" {
+    let server = try { demo.make_app().serve(0) } catch {
+        e: socket.SocketError if e.kind == "permission_denied" => {
+            skip("Loopback listeners are unavailable")
+        }
+    }
+    defer server.close()
+    let created = http.post(server.url("/notes"), json: ["text": "  Learn Mah  "])
+    assert_eq(created.status, 201)
+    assert_eq(created.json()["text"], "Learn Mah")
+    let id = created.json()["id"]
+    let path = "/notes/" + id
+    assert_eq(http.get(server.url(path)).json()["id"], id)
+    let head = http.head(server.url(path))
+    assert_eq(head.status, 200)
+    assert_eq(head.text(), "")
+    assert_eq(http.post(server.url("/notes"), json: ["text": "  "]).status, 400)
+    assert_eq(http.delete(server.url(path)).status, 204)
+    assert_eq(http.get(server.url(path)).status, 404)
+    let docs = http.get(server.url("/docs"))
+    assert_eq(docs.status, 200)
+    assert(docs.text().contains("SwaggerUIBundle"))
+    let spec = http.get(server.url("/openapi.json"))
+    assert_eq(spec.status, 200)
+    assert_eq(spec.json()["paths"]["/notes/{id}"]["get"]["summary"], "Read a note by ID.")
+}
+
+fn demo_request(method: String, path: String, body: String = "") -> http.Request {
+    http.Request {
+        method: method,
+        target: path,
+        path: path,
+        query: none,
+        version: "HTTP/1.1",
+        headers: [["content-type", "application/json"]],
+        body: body.to_bytes(),
+        peer_host: "127.0.0.1",
+        peer_port: 12345,
+        tls: false
+    }
+}
+
+test "demo creates, lists, looks up and deletes independent notes" {
+    let api = demo.make_app()
+    let created = api.handle(demo_request("POST", "/notes", "{\"text\":\"   Learn Mah   \"}"))
+    assert_eq(created.status, 201)
+    let note = json.parse(created.body)
+    assert_eq(note["text"], "Learn Mah")
+    let listing = api.handle(demo_request("GET", "/notes"))
+    assert_eq(json.parse(listing.body)[0]["id"], note["id"])
+    let path = "/notes/" + note["id"]
+    assert_eq(api.handle(demo_request("GET", path)).status, 200)
+    assert_eq(demo.make_app().handle(demo_request("GET", path)).status, 404)
+    assert_eq(api.handle(demo_request("DELETE", path)).status, 204)
+    assert_eq(api.handle(demo_request("GET", path)).status, 404)
+    assert_eq(api.handle(demo_request("GET", "/health")).status, 200)
+    let docs = api.handle(demo_request("GET", "/docs"))
+    assert(docs.body.contains("SwaggerUIBundle"))
+    let spec = json.parse(api.handle(demo_request("GET", "/openapi.json")).body)
+    let text = spec["components"]["schemas"]["NewNote"]["properties"]["text"]
+    assert_eq(text["examples"][0], "Learn Mah")
+}

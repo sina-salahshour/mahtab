@@ -1,0 +1,67 @@
+import "std:test"
+import http from "std:http"
+import fs from "std:fs"
+import mahtab from "./lib"
+import templates from "./templates"
+
+@mahtab.get("/fixed")
+@mahtab.render("main.html")
+fn fixed() -> Map<String, Unknown> { ["title": "<moon>"] }
+
+@mahtab.get("/dynamic")
+fn dynamic() -> templates.View { mahtab.view("line.html", ["title": "luna"], status: 201) }
+
+fn get_request(path: String) -> http.Request {
+    http.Request {
+        method: "GET",
+        target: path,
+        path: path,
+        query: none,
+        version: "HTTP/1.1",
+        headers: [],
+        body: "".to_bytes(),
+        peer_host: "127.0.0.1",
+        peer_port: 12345,
+        tls: false
+    }
+}
+
+test "templates render nested paths, branches, scoped loops, includes and escaped HTML" {
+    let root = fs.temp_dir()
+    defer fs.remove(root, recursive: true)
+    fs.write_text(
+        root + "/main.html",
+        "{# suppressed #}{% if title %}<h1>{{ title }}</h1>{% endif %}{% for entry in list %}{% include \"line.html\" %}{% else %}empty{% endfor %}{{ entry.name }}"
+    )
+    fs.write_text(root + "/line.html", "[{{ entry.name }}|{{ title }}]")
+    let model: Map<String, Unknown> = [:]
+    model["title"] = "<\"'&>"
+    model["list"] = [["name": "one"], ["name": "two"]]
+    model["entry"] = ["name": "outside"]
+    let api = mahtab.app().views(root).mount_handler(fixed).mount_handler(dynamic)
+    assert_eq(
+        api.render("main.html", model),
+        "<h1>&lt;&quot;&#39;&amp;&gt;</h1>[one|&lt;&quot;&#39;&amp;&gt;][two|&lt;&quot;&#39;&amp;&gt;]outside"
+    )
+    let fixed_reply = api.handle(get_request("/fixed"))
+    assert_eq(fixed_reply.status, 200)
+    assert_eq(fixed_reply.header("content-type"), "text/html; charset=utf-8")
+    assert_eq(fixed_reply.body, "<h1>&lt;moon&gt;</h1>empty")
+    let dynamic_reply = api.handle(get_request("/dynamic"))
+    assert_eq(dynamic_reply.status, 201)
+    assert_eq(dynamic_reply.body, "[|luna]")
+    assert(api.openapi()["paths"]["/fixed"]["get"]["responses"]["200"]["content"].has("text/html"))
+}
+
+test "templates reject malformed blocks, invalid paths and include cycles" {
+    let root = fs.temp_dir()
+    defer fs.remove(root, recursive: true)
+    let api = mahtab.app().views(root)
+    fs.write_text(root + "/bad.html", "{% if value %}unclosed")
+    fs.write_text(root + "/loop.html", "{% include \"loop.html\" %}")
+    assert_throws(fn() { api.render("bad.html") })
+    assert_throws(fn() { api.render("loop.html") })
+    assert_throws(fn() { api.render("../no.html") })
+    fs.write_text(root + "/bad.html", "{% include \"../../no.html\" %}")
+    assert_throws(fn() { api.render("bad.html") })
+}

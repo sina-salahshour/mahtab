@@ -1,0 +1,265 @@
+import "std:test"
+import http from "std:http"
+import json from "std:json"
+import mahtab from "./lib"
+import "./context"
+
+fn request(
+    method: String,
+    target: String,
+    headers: Vector<Vector<String>> = [],
+    body: String = ""
+) -> http.Request {
+    let parts = target.split("?", 1)
+    http.Request {
+        method: method,
+        target: target,
+        path: parts[0],
+        query: parts[1],
+        version: "HTTP/1.1",
+        headers: headers,
+        body: body.to_bytes(),
+        peer_host: "127.0.0.1",
+        peer_port: 12345,
+        tls: false
+    }
+}
+
+fn payload(reply: http.Reply) -> Unknown { json.parse(reply.body) }
+
+struct Service { label: String }
+struct Item { id: Number, label: String, flag: Bool, alias: Option<String> }
+
+fn allow(ctx: Context) -> Bool { ctx.request.header("x-allow") == "yes" }
+
+fn trace(ctx: Context, next: fn() -> http.Reply) -> http.Reply {
+    ctx.state["trace"] = ctx.state["trace"] + " route"
+    next().set_header("x-route", ctx.state["trace"])
+}
+
+@mahtab.controller("/v1/items", tags: ["items"])
+@mahtab.guard(allow)
+struct ItemsController { }
+
+impl ItemsController {
+    ## Read an item.
+    ## Reads the item with the supplied numeric ID.
+    @mahtab.get("/{item-id}", errors: [404])
+    @mahtab.intercept(trace)
+    fn show(
+        self,
+        service: Service,
+        ## Numeric item identifier.
+        @mahtab.path("item-id") @mahtab.minimum(1) id: Number,
+        @mahtab.header("X-Alias") alias: Option<String>,
+        @mahtab.query("verbose") flag: Bool = false
+    ) -> Item {
+        Item { id: id, label: service.label, flag: flag, alias: alias }
+    }
+}
+
+fn trim(value: String) -> String { value.trim() }
+
+fn different(data) -> Bool { data.first != data.second }
+
+@mahtab.validate(different)
+struct Pair {
+    @mahtab.min_length(2) @mahtab.pipe(trim) first: String,
+    second: String
+}
+
+@mahtab.post("/pairs")
+fn create_pair(@mahtab.body() input: Pair) -> Pair { input }
+
+@mahtab.post("/optional")
+fn optional_body(@mahtab.body() input: Option<Vector<Number>>) -> Option<Vector<Number>> { input }
+
+struct Tree { children: Vector<Tree>, label: String }
+enum Choice { Empty, Value { amount: Number } }
+
+@mahtab.get("/tree")
+fn tree() -> Tree { Tree { children: [], label: "root" } }
+
+@mahtab.get("/choice")
+fn choice() -> Choice { Choice.Empty }
+
+@mahtab.get("/async")
+fn async_value() -> Promise<String> {
+    detach {
+        sleep_async(1);
+        "resolved"
+    }
+}
+
+@mahtab.controller("/conflict")
+struct Conflict { }
+
+impl Conflict {
+    @mahtab.get("/first")
+    fn first(self) -> String { "first" }
+    @mahtab.get("/{missing}")
+    fn invalid(self) -> String { "invalid" }
+}
+
+test "controller binds path, query, header and providers and applies guard and interceptor" {
+    let api = mahtab.app().provide(Service { label: "from provider" }).mount(ItemsController { })
+    api.use(fn(ctx, next) {
+        ctx.state["trace"] = "middleware"
+        next().set_header("x-outer", "applied")
+    })
+    let denied = api.handle(request("GET", "/v1/items/3"))
+    assert_eq(denied.status, 403)
+    assert_eq(denied.header("x-outer"), "applied")
+    let headers = [["x-allow", "yes"], ["X-Alias", "Luna"]]
+    let response = api.handle(request("GET", "/v1/items/%33/?verbose=true", headers: headers))
+    assert_eq(response.status, 200)
+    assert_eq(response.header("x-route"), "middleware route")
+    assert_eq(payload(response)["id"], 3)
+    assert_eq(payload(response)["alias"], "Luna")
+    assert_eq(payload(response)["flag"], true)
+    assert_eq(payload(response)["label"], "from provider")
+    let allowed = [["x-allow", "yes"]]
+    let defaults = api.handle(request("GET", "/v1/items/3", headers: allowed))
+    assert_eq(payload(defaults)["flag"], false)
+    assert_eq(payload(defaults)["alias"], none)
+    assert_eq(api.handle(request("GET", "/v1/items/no", headers: allowed)).status, 400)
+    assert_eq(api.handle(request("GET", "/v1/items/0", headers: allowed)).status, 400)
+    assert_eq(api.handle(request("GET", "/v1/items/3?verbose=no", headers: allowed)).status, 400)
+    assert_eq(api.handle(request("GET", "/v1/items/3?verbose=%Z0", headers: allowed)).status, 400)
+}
+
+test "JSON bindings check types, apply field and struct hooks and accept optional bodies" {
+    let api = mahtab.app().mount_handler(create_pair).mount_handler(optional_body)
+    let headers = [["Content-Type", "application/json; charset=utf-8"]]
+    let result = api.handle(
+        request(
+            "POST",
+            "/pairs",
+            headers: headers,
+            body: "{\"first\":\"  cat  \",\"second\":\"dog\"}"
+        )
+    )
+    assert_eq(result.status, 201)
+    assert_eq(payload(result)["first"], "cat")
+    for let invalid in [
+        "{}",
+        "null",
+        "{",
+        "{\"first\":8,\"second\":\"dog\"}",
+        "{\"first\":\"  c  \",\"second\":\"dog\"}",
+        "{\"first\":\" cat \",\"second\":\"cat\"}"
+    ] {
+        assert_eq(
+            api.handle(request("POST", "/pairs", headers: headers, body: invalid)).status,
+            400
+        )
+    }
+    assert_eq(api.handle(request("POST", "/pairs", body: "{}")).status, 415)
+    assert_eq(api.handle(request("POST", "/pairs")).status, 400)
+    let optional = api.handle(request("POST", "/optional"))
+    assert_eq(optional.status, 201)
+    assert_eq(payload(optional), none)
+    let vector = api.handle(
+        request(
+            "POST",
+            "/optional",
+            headers: [["content-type", "application/vnd.mahtab+json"]],
+            body: "[1,2]"
+        )
+    )
+    assert_eq(payload(vector)[1], 2)
+}
+
+test "routing favors literals and negotiates HEAD, OPTIONS and 405" {
+    let api = mahtab.app().get("/items/{id}", fn(ctx) { ctx.params["id"] }).post(
+        "/items/top",
+        fn(ctx) { "top" }
+    ).route("HEAD", "/items/{id}", fn(ctx) { http.Reply.empty(202) }, status: 202)
+    assert_eq(payload(api.handle(request("GET", "/items/a%2Fb"))), "a/b")
+    assert_eq(payload(api.handle(request("GET", "/items/hello+world"))), "hello+world")
+    assert_eq(api.handle(request("GET", "/items/top")).status, 405)
+    assert_eq(api.handle(request("GET", "/items/top")).header("allow"), "POST, OPTIONS")
+    assert_eq(api.handle(request("HEAD", "/items/3")).status, 202)
+    let options = api.handle(request("OPTIONS", "/items/3"))
+    assert_eq(options.status, 204)
+    assert_eq(options.header("allow"), "GET, HEAD, OPTIONS")
+    assert_eq(api.handle(request("GET", "/unknown")).status, 404)
+    assert_eq(api.handle(request("GET", "/items/%GG")).status, 400)
+}
+
+test "route configuration is checked atomically and apps are independent" {
+    let api = mahtab.app()
+    assert_throws(fn() { api.mount(Conflict { }) })
+    assert_eq(api.handle(request("GET", "/conflict/first")).status, 404)
+    assert_throws(fn() { api.mount(ItemsController { }) })
+    api.get("/items/{id}", fn(ctx) { "ok" })
+    assert_throws(fn() { api.get("/items/{id}", fn(ctx) { "duplicate" }) })
+    assert_throws(fn() { api.post("/items/{other}", fn(ctx) { "ambiguous" }) })
+    assert_eq(mahtab.app().handle(request("GET", "/items/1")).status, 404)
+}
+
+test "async handlers and middleware can await and unexpected errors are sanitized" {
+    let api = mahtab.app().mount_handler(async_value)
+    api.use(fn(ctx, next) {
+        detach {
+            sleep_async(1);
+            next()
+        }
+    })
+    api.get("/bad", fn(ctx) { 1 / 0 })
+    assert_eq(payload(api.handle(request("GET", "/async"))), "resolved")
+    let internal = api.handle(request("GET", "/bad"))
+    assert_eq(internal.status, 500)
+    assert_eq(payload(internal)["message"], "Internal Server Error")
+    api.on_error(fn(error, ctx) { http.Reply.text("custom " + ctx.request.path, status: 500) })
+    assert_eq(api.handle(request("GET", "/bad")).body, "custom /bad")
+}
+
+test "OpenAPI uses route metadata, defaults, recursive DTOs and tagged enums" {
+    let api = mahtab.app("Example", version: "2.0.0").provide(Service { label: "service" }).mount(
+        ItemsController { }
+    ).mount_handler(create_pair).mount_handler(optional_body).mount_handler(tree).mount_handler(
+        choice
+    ).mount_handler(async_value).docs()
+    let spec = api.openapi()
+    let paths = spec["paths"]
+    let show = paths["/v1/items/{item-id}"]["get"]
+    assert_eq(spec["openapi"], "3.1.1")
+    assert_eq(spec["info"]["version"], "2.0.0")
+    assert_eq(show["summary"], "Read an item.")
+    assert_eq(show["description"], "Reads the item with the supplied numeric ID.")
+    assert_eq(show["operationId"], "show")
+    assert_eq(show["tags"][0], "items")
+    assert_eq(show["parameters"].len(), 3)
+    assert_eq(show["parameters"][0]["required"], true)
+    assert_eq(show["parameters"][0]["schema"]["minimum"], 1)
+    assert_eq(show["parameters"][1]["name"], "x-alias")
+    assert_eq(show["parameters"][1]["required"], false)
+    assert_eq(show["parameters"][2]["schema"]["default"], false)
+    assert(show["responses"].has("403"))
+    assert(show["responses"].has("404"))
+    let schemas = spec["components"]["schemas"]
+    assert_eq(schemas["Pair"]["properties"]["first"]["minLength"], 2)
+    assert_eq(
+        schemas["Tree"]["properties"]["children"]["items"]["$ref"],
+        "#/components/schemas/Tree"
+    )
+    assert_eq(schemas["Choice"]["oneOf"][0]["const"], "Empty")
+    assert_eq(
+        schemas["Choice"]["oneOf"][1]["properties"]["Value"]["properties"]["amount"]["type"],
+        "number"
+    )
+    assert_eq(paths["/optional"]["post"]["requestBody"]["required"], false)
+    assert_eq(
+        paths["/async"]["get"]["responses"]["200"]["content"]["application/json"]["schema"]["type"],
+        "string"
+    )
+    assert(!paths.has("/docs"))
+    assert(!paths.has("/openapi.json"))
+    assert_eq(api.handle(request("GET", "/openapi.json")).status, 200)
+}
+
+test "request logging can be disabled per app" {
+    let api = mahtab.app().logging(false).get("/quiet", fn(ctx) { "quiet" })
+    assert_eq(api.handle(request("GET", "/quiet")).status, 200)
+}

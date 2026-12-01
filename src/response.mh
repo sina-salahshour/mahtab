@@ -1,0 +1,89 @@
+import http from "std:http"
+import reflect from "std:reflect"
+import meta from "./metadata"
+
+## The field's JSON property name, or none when the field is hidden.
+export fn field_name(field: reflect.Field) -> Unknown {
+    if reflect.find(field.decorators, meta.ResponseHide) != none { return none }
+    let alias = reflect.find(field.decorators, meta.ResponseName)
+    if alias != none { return alias.unwrap().name }
+    field.name
+}
+
+export fn add_field(object: Map<String, Unknown>, name: String, value: Unknown) {
+    if object.has(name) { meta.invalid("Duplicate response property '" + name + "'") }
+    object[name] = value
+}
+
+fn enter(stack: Vector<Unknown>, value: Unknown) {
+    for let parent in stack {
+        if parent == value { meta.invalid("A response value contains itself") }
+    }
+    stack.push(value)
+}
+
+fn project(value: Unknown, stack: Vector<Unknown>) -> Unknown {
+    match value {
+        none => { return none }
+        some(item) => { return project(item, stack) }
+        _ => { }
+    }
+    let kind = reflect.type_of(value)
+    if kind == Number | kind == String | kind == Bool { return value }
+
+    fn object(value_fields: Map<String, Unknown>, declaration: Vector<reflect.Field>) -> Map<
+        String,
+        Unknown
+    > {
+        let out: Map<String, Unknown> = [:]
+        for let field in declaration {
+            let name = field_name(field)
+            if name != none { add_field(out, name, project(value_fields[field.name], stack)) }
+        }
+        out
+    }
+
+    enter(stack, value)
+    defer stack.pop()
+    if kind == Vector {
+        let out: Vector<Unknown> = []
+        for let item in value { out.push(project(item, stack)) }
+        return out
+    }
+    if kind == Map {
+        let out: Map<Unknown, Unknown> = [:]
+        for let key in value { out[key] = project(value[key], stack) }
+        return out
+    }
+    match reflect.schema(kind) {
+        some(
+            reflect.Schema.Struct {
+                type: _,
+                doc: _,
+                type_params: _,
+                fields: declared,
+                decorators: _
+            }
+        ) => {
+            object(reflect.fields(value), declared)
+        }
+        some(reflect.Schema.Enum { type: _, doc: _, type_params: _, variants, decorators: _ }) => {
+            let name = reflect.variant(value)
+            for let item in variants {
+                if item.name == name {
+                    if item.fields.len() == 0 { return name }
+                    return [name: object(reflect.fields(value), item.fields)]
+                }
+            }
+            value
+        }
+        # The standard serializer reports unsupported native values as before.
+        none => { value }
+    }
+}
+
+export fn value(value: Unknown) -> Unknown { project(value, []) }
+
+export fn json(value: Unknown, status: Number = 200, headers: Unknown = [:]) -> http.Reply {
+    http.Reply.json(project(value, []), status: status, headers: headers)
+}

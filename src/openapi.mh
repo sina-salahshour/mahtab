@@ -1,0 +1,315 @@
+import http from "std:http"
+import reflect from "std:reflect"
+import meta from "./metadata"
+import router from "./router"
+
+import projection from "./response"
+import templates from "./templates"
+
+struct Schemas {
+    entries: Map<String, Unknown>,
+    types: Vector<Type<Unknown>>,
+    names: Vector<String>,
+    outputs: Vector<Bool>
+}
+
+fn content(schema: Map<String, Unknown>) -> Map<String, Unknown> {
+    ["application/json": ["schema": schema]]
+}
+
+impl Schemas {
+    fn annotations(
+        self,
+        schema: Map<String, Unknown>,
+        decorators: Vector<Unknown>,
+        doc: String = "",
+        nullable: Bool = false,
+        output: Bool = false
+    ) -> Map<String, Unknown> {
+        let target = schema
+        if nullable { target = schema["anyOf"][0] }
+        for let decorator in decorators {
+            let kind = reflect.type_of(decorator)
+            if kind == meta.Constraint {
+                let key = decorator.keyword
+                let prior = target[key]
+                if prior == none {
+                    target[key] = decorator.limit
+                } elif key == "minimum" | key == "minLength" {
+                    if decorator.limit > prior { target[key] = decorator.limit }
+                } elif decorator.limit < prior {
+                    target[key] = decorator.limit
+                }
+            }
+            if kind == meta.Example {
+                let example = if output {
+                    projection.value(decorator.value)
+                } else {
+                    decorator.value
+                }
+                schema["examples"] = [example]
+            }
+        }
+        if doc != "" { schema["description"] = doc }
+        schema
+    }
+
+    fn object(self, fields: Vector<reflect.Field>, output: Bool) -> Map<String, Unknown> {
+        let properties: Map<String, Unknown> = [:]
+        let required: Vector<String> = []
+        for let field in fields {
+            let name = if output { projection.field_name(field) } else { field.name }
+            if name == none { continue }
+            let optional = meta.optional(field.type)
+            let schema = self.annotations(
+                self.schema(field.type, output),
+                field.decorators,
+                field.doc,
+                optional,
+                output
+            )
+            if output {
+                projection.add_field(properties, name, schema)
+            } else {
+                properties[name] = schema
+            }
+            if !optional { required.push(name) }
+        }
+        let schema: Map<String, Unknown> = [:]
+        schema["type"] = "object"
+        schema["properties"] = properties
+        if required.len() > 0 { schema["required"] = required }
+        schema
+    }
+
+    fn component(self, t: Type<Unknown>, declared: reflect.Schema, output: Bool) -> Map<
+        String,
+        Unknown
+    > {
+        let base = "" + t
+        for let item, let i in self.types {
+            if item != t { continue }
+            if self.outputs[i] == output {
+                return ["$ref": "#/components/schemas/" + self.names[i]]
+            }
+            base = "" + t + (if output { "Response" } else { "Request" })
+        }
+        let name = base
+        let number = 2
+        while self.entries.has(name) {
+            name = base + "_" + number
+            number = number + 1
+        }
+        self.types.push(t)
+        self.outputs.push(output)
+        self.names.push(name)
+        self.entries[name] = [:]
+        self.entries[name] = match declared {
+            reflect.Schema.Struct { type: _, doc, type_params: _, fields, decorators } => {
+                self.annotations(self.object(fields, output), decorators, doc, output: output)
+            }
+            reflect.Schema.Enum { type: _, doc, type_params: _, variants, decorators } => {
+                let branches: Vector<Unknown> = []
+                for let variant in variants {
+                    let schema: Map<String, Unknown> = [:]
+                    if variant.fields.len() == 0 {
+                        schema["type"] = "string"
+                        schema["const"] = variant.name
+                    } else {
+                        schema["type"] = "object"
+                        schema["properties"] = [variant.name: self.object(variant.fields, output)]
+                        schema["required"] = [variant.name]
+                        schema["additionalProperties"] = false
+                    }
+                    branches.push(
+                        self.annotations(schema, variant.decorators, variant.doc, output: output)
+                    )
+                }
+                let schema: Map<String, Unknown> = ["oneOf": branches]
+                self.annotations(schema, decorators, doc, output: output)
+            }
+        }
+        ["$ref": "#/components/schemas/" + name]
+    }
+
+    fn schema(self, ref: reflect.TypeRef, output: Bool = false) -> Map<String, Unknown> {
+        match ref {
+            reflect.TypeRef.Named { type: t, args: args } => {
+                if t == String { return ["type": "string"] }
+                if t == Number { return ["type": "number"] }
+                if t == Bool { return ["type": "boolean"] }
+                if t == None { return ["type": "null"] }
+                if t == Option {
+                    return [
+                        "anyOf": [self.schema(meta.optional_value(ref), output), ["type": "null"]]
+                    ]
+                }
+                let schema: Map<String, Unknown> = [:]
+                if t == Vector {
+                    schema["type"] = "array"
+                    schema["items"] = if args.len() > 0 {
+                        self.schema(args[0], output)
+                    } else {
+                        [:]
+                    }
+                    return schema
+                }
+                if t == Map {
+                    schema["type"] = "object"
+                    if args.len() > 1 {
+                        schema["additionalProperties"] = self.schema(args[1], output)
+                    }
+                    return schema
+                }
+                let declared = reflect.schema(t)
+                if declared != none { return self.component(t, declared.unwrap(), output) }
+            }
+            _ => { }
+        }
+        [:]
+    }
+}
+
+fn description(status: Number) -> String {
+    let phrase = http.reason_phrase(status)
+    if phrase == "" { return "HTTP " + status }
+    phrase
+}
+
+fn error_response(status: Number) -> Map<String, Unknown> {
+    let response: Map<String, Unknown> = [:]
+    response["description"] = description(status)
+    response["content"] = content(["$ref": "#/components/schemas/HttpError"])
+    response
+}
+
+fn operation(entry: router.Endpoint, schemas: Schemas) -> Map<String, Unknown> {
+    let out: Map<String, Unknown> = [:]
+    if entry.signature.doc != "" {
+        let lines = entry.signature.doc.split("\n", 1)
+        out["summary"] = lines[0]
+        if lines.len() > 1 { out["description"] = lines[1] }
+    }
+    if entry.tags.len() > 0 { out["tags"] = entry.tags.copy() }
+    let inputs: Vector<Unknown> = []
+    let responses: Map<String, Unknown> = [:]
+    if entry.raw {
+        for let segment in entry.segments {
+            if segment.dynamic {
+                let parameter: Map<String, Unknown> = [:]
+                parameter["in"] = "path"
+                parameter["name"] = segment.text
+                parameter["required"] = true
+                parameter["schema"] = ["type": "string"]
+                inputs.push(parameter)
+            }
+        }
+    }
+    for let param in entry.parameters {
+        let source = param.source
+        let decl = param.declaration
+        if source == "body" {
+            let body: Map<String, Unknown> = [:]
+            body["required"] = param.required
+            let schema = schemas.annotations(
+                schemas.schema(decl.type),
+                decl.decorators,
+                nullable: meta.optional(decl.type)
+            )
+            if decl.default != none { schema["default"] = decl.default.unwrap() }
+            body["content"] = content(schema)
+            if decl.doc != "" { body["description"] = decl.doc }
+            out["requestBody"] = body
+            responses["400"] = error_response(400)
+            responses["415"] = error_response(415)
+        } elif source == "path" | source == "query" | source == "header" {
+            responses["400"] = error_response(400)
+            if source == "header" {
+                if param.name == "accept" | param.name == "content-type" | param.name == "authorization" {
+                    continue
+                }
+            }
+            let parameter: Map<String, Unknown> = [:]
+            parameter["in"] = source
+            parameter["name"] = param.name
+            parameter["required"] = param.required
+            let ref = if meta.optional(decl.type) {
+                meta.optional_value(decl.type)
+            } else {
+                decl.type
+            }
+            let schema = schemas.schema(ref)
+            if meta.named(ref) == none { schema["type"] = "string" }
+            let default = decl.default
+            if default != none {
+                let value = default.unwrap()
+                if value != none { schema["default"] = value }
+            }
+            parameter["schema"] = schemas.annotations(schema, decl.decorators)
+            if decl.doc != "" { parameter["description"] = decl.doc }
+            inputs.push(parameter)
+        }
+    }
+    if inputs.len() > 0 { out["parameters"] = inputs }
+    if entry.guards.len() > 0 { responses["403"] = error_response(403) }
+    for let error in entry.errors { responses["" + error] = error_response(error) }
+    responses["500"] = error_response(500)
+    if entry.method == "HEAD" {
+        for let response in responses.values() { response.remove("content") }
+    }
+    let success: Map<String, Unknown> = [:]
+    success["description"] = description(entry.status)
+    let returns = meta.response_type(entry.signature.returns)
+    if entry.method != "HEAD" & entry.status != 204 & entry.status != 205 & entry.status != 304 {
+        let type = meta.named(returns)
+        if entry.template != "" | type == templates.View {
+            success["content"] = ["text/html": ["schema": ["type": "string"]]]
+        } elif type != http.Reply & type != None {
+            success["content"] = content(schemas.schema(returns, true))
+        }
+    }
+    responses["" + entry.status] = success
+    out["responses"] = responses
+    out
+}
+
+export fn document(routes: Vector<router.Endpoint>, title: String, version: String) -> Map<
+    String,
+    Unknown
+> {
+    let schemas = Schemas { entries: [:], types: [], names: [], outputs: [] }
+    let errors: Map<String, Unknown> = [:]
+    errors["type"] = "object"
+    errors["properties"] = ["status": ["type": "integer"], "message": ["type": "string"]]
+    errors["required"] = ["status", "message"]
+    schemas.entries["HttpError"] = errors
+    let paths: Map<String, Map<String, Unknown>> = [:]
+    let used: Map<String, Bool> = [:]
+    for let entry in routes {
+        if !entry.documented { continue }
+        if !paths.has(entry.path) { paths[entry.path] = [:] }
+        let details = operation(entry, schemas)
+        let base = entry.signature.name
+        if base != "" {
+            let id = base
+            let suffix = 2
+            while used.has(id) {
+                id = base + "_" + suffix
+                suffix = suffix + 1
+            }
+            used[id] = true
+            details["operationId"] = id
+        }
+        paths[entry.path][entry.method.to_lower()] = details
+    }
+    let spec: Map<String, Unknown> = [:]
+    spec["openapi"] = "3.1.1"
+    spec["info"] = ["title": title, "version": version]
+    spec["paths"] = paths
+    spec["components"] = ["schemas": schemas.entries]
+    spec
+}
+
+export fn swagger() -> String {
+    "<!doctype html>\n" + "<html lang=\"en\"><head><meta charset=\"utf-8\">" + "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">" + "<title>API documentation</title>" + "<link rel=\"stylesheet\" href=\"https://unpkg.com/swagger-ui-dist@5.17.14/swagger-ui.css\">" + "</head><body><div id=\"swagger-ui\"></div>" + "<script src=\"https://unpkg.com/swagger-ui-dist@5.17.14/swagger-ui-bundle.js\"></script>" + "<script>SwaggerUIBundle({url:'/openapi.json',dom_id:'#swagger-ui',deepLinking:true,validatorUrl:null});</script>" + "</body></html>"
+}

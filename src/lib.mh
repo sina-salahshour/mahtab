@@ -1,0 +1,398 @@
+import http from "std:http"
+import reflect from "std:reflect"
+import meta from "./metadata"
+import router from "./router"
+import openapi from "./openapi"
+import responses from "./response"
+import templates from "./templates"
+import time from "std:time"
+import "./context"
+
+## Groups a struct's decorated instance methods under a path prefix.
+export fn controller(prefix: String = "", tags: Vector<String> = []) -> meta.Controller {
+    meta.Controller { prefix: prefix, tags: tags }
+}
+
+## Attaches an HTTP method, path template and optional status metadata.
+export fn route(
+    method: String,
+    path: String,
+    status: Number = 0,
+    errors: Vector<Number> = []
+) -> meta.Route {
+    meta.Route { method: method.to_upper(), path: path, status: status, errors: errors }
+}
+
+export fn get(path: String = "/", status: Number = 0, errors: Vector<Number> = []) -> meta.Route {
+    route("GET", path, status, errors)
+}
+
+export fn post(path: String = "/", status: Number = 0, errors: Vector<Number> = []) -> meta.Route {
+    route("POST", path, status, errors)
+}
+
+export fn put(path: String = "/", status: Number = 0, errors: Vector<Number> = []) -> meta.Route {
+    route("PUT", path, status, errors)
+}
+
+export fn patch(path: String = "/", status: Number = 0, errors: Vector<Number> = []) -> meta.Route {
+    route("PATCH", path, status, errors)
+}
+
+export fn delete(
+    path: String = "/",
+    status: Number = 0,
+    errors: Vector<Number> = []
+) -> meta.Route {
+    route("DELETE", path, status, errors)
+}
+
+export fn head(path: String = "/", status: Number = 0, errors: Vector<Number> = []) -> meta.Route {
+    route("HEAD", path, status, errors)
+}
+
+export fn options(
+    path: String = "/",
+    status: Number = 0,
+    errors: Vector<Number> = []
+) -> meta.Route {
+    route("OPTIONS", path, status, errors)
+}
+
+export fn path(name: String = "") -> meta.Binding { meta.Binding { source: "path", name: name } }
+export fn query(name: String = "") -> meta.Binding { meta.Binding { source: "query", name: name } }
+export fn header(name: String = "") -> meta.Binding {
+    meta.Binding { source: "header", name: name }
+}
+export fn body() -> meta.Binding { meta.Binding { source: "body", name: "" } }
+export fn context() -> meta.Binding { meta.Binding { source: "context", name: "" } }
+export fn request() -> meta.Binding { meta.Binding { source: "request", name: "" } }
+
+fn bad_decorator(message: String) -> Never {
+    throw RuntimeError.ArgumentError { message: message }
+}
+
+## The guard receives a Context. It must return true to permit a request.
+export fn guard(check: Unknown) -> meta.Guard {
+    if reflect.type_of(check) != Function { bad_decorator("Guard must be a function") }
+    meta.Guard { check: check }
+}
+
+## The interceptor receives a Context and a next() function that returns a Reply.
+export fn intercept(around: Unknown) -> meta.Interceptor {
+    if reflect.type_of(around) != Function { bad_decorator("Interceptor must be a function") }
+    meta.Interceptor { around: around }
+}
+
+## Transforms a bound argument or a struct field.
+export fn pipe(transform: Unknown) -> meta.Pipe {
+    if reflect.type_of(transform) != Function { bad_decorator("Pipe must be a function") }
+    meta.Pipe { transform: transform }
+}
+
+## Validates the whole struct after its field hooks. A true result accepts it.
+export fn validate(check: Unknown) -> meta.Validation {
+    if reflect.type_of(check) != Function { bad_decorator("Validator must be a function") }
+    meta.Validation { check: check }
+}
+
+fn length_constraint(keyword: String, limit: Number) -> meta.Constraint {
+    if limit < 0 | limit != limit // 1 { bad_decorator("A length must be a nonnegative integer") }
+    meta.Constraint { keyword: keyword, limit: limit }
+}
+
+export fn min_length(limit: Number) -> meta.Constraint { length_constraint("minLength", limit) }
+export fn max_length(limit: Number) -> meta.Constraint { length_constraint("maxLength", limit) }
+export fn minimum(limit: Number) -> meta.Constraint {
+    meta.Constraint { keyword: "minimum", limit: limit }
+}
+export fn maximum(limit: Number) -> meta.Constraint {
+    meta.Constraint { keyword: "maximum", limit: limit }
+}
+export fn example(value: Unknown) -> meta.Example { meta.Example { value: value } }
+
+## Use an alternate property name for a field in a JSON response.
+export fn rename(name: String) -> meta.ResponseName { meta.ResponseName { name: name } }
+
+## Omit a field from JSON responses.
+export fn hide() -> meta.ResponseHide { meta.ResponseHide { } }
+
+## Send JSON with the same field projection as an automatically serialized route.
+export fn json(value: Unknown, status: Number = 200, headers: Unknown = [:]) -> http.Reply {
+    responses.json(value, status: status, headers: headers)
+}
+
+## Render a route's returned parameter map with this template.
+export fn render(name: String) -> meta.Render { meta.Render { name: name } }
+
+## Choose a template and parameters at runtime.
+export fn view(
+    name: String,
+    parameters: Map<String, Unknown> = [:],
+    status: Number = 0
+) -> templates.View {
+    templates.View { name: name, parameters: parameters, status: status }
+}
+
+## Create an HTTP error to throw in a handler, guard or pipe.
+export fn error(status: Number, message: String) -> meta.HttpError { meta.problem(status, message) }
+
+export struct App {
+    title: String,
+    version: String,
+    routes: Vector<router.Endpoint>,
+    middleware: Vector<Unknown>,
+    providers: Vector<Unknown>,
+    error_handler: Unknown,
+    template_engine: Unknown,
+    request_logging: Bool
+}
+
+## Create an application. Each instance owns its routes, middleware and providers.
+export fn app(title: String = "Mahtab API", version: String = "1.0.0") -> App {
+    App {
+        title: title,
+        version: version,
+        routes: [],
+        middleware: [],
+        providers: [],
+        error_handler: none,
+        template_engine: none,
+        request_logging: true
+    }
+}
+
+impl App {
+    ## Install a singleton available to decorated parameters of its nominal type.
+    fn provide(self, value: Unknown) -> App {
+        let kind = reflect.type_of(value)
+        for let prior in self.providers {
+            if reflect.type_of(prior) == kind { meta.invalid("Duplicate provider for " + kind) }
+        }
+        self.providers.push(value)
+        self
+    }
+
+    ## Mount a decorated controller instance and all its decorated instance methods.
+    fn mount(self, instance: Unknown) -> App {
+        let kind = reflect.type_of(instance)
+        let decorators = match reflect.schema(kind) {
+            some(
+                reflect.Schema.Struct { type: _, doc: _, type_params: _, fields: _, decorators }
+            ) => { decorators }
+            _ => { meta.invalid("Expected a controller instance") }
+        }
+        let declaration = reflect.find(decorators, meta.Controller)
+        if declaration == none { meta.invalid("Missing @controller on " + kind) }
+        let group = declaration.unwrap()
+        let routes = self.routes.copy()
+        for let method in reflect.methods(kind) {
+            let sig = reflect.signature(method.function)
+            for let annotation in sig.decorators {
+                if reflect.type_of(annotation) != meta.Route { continue }
+                if !method.is_method | method.trait_name != none {
+                    meta.invalid(
+                        "Controller routes must be inherent instance methods: " + method.name
+                    )
+                }
+                let data = meta.Route {
+                    method: annotation.method,
+                    path: router.join_path(group.prefix, annotation.path),
+                    status: annotation.status,
+                    errors: annotation.errors
+                }
+                let entry = router.endpoint(
+                    data,
+                    method.function,
+                    receiver: instance,
+                    tags: group.tags,
+                    controller_decorators: decorators
+                )
+                router.check_providers(entry, self.providers)
+                router.add(routes, entry)
+            }
+        }
+        if routes.len() == self.routes.len() { meta.invalid("No routes declared on " + kind) }
+        self.routes = routes
+        self
+    }
+
+    ## Mount a decorated standalone function.
+    fn mount_handler(self, handler: Unknown) -> App {
+        if reflect.type_of(handler) != Function { meta.invalid("Route handler must be a function") }
+        let sig = reflect.signature(handler)
+        let routes = self.routes.copy()
+        for let annotation in sig.decorators {
+            if reflect.type_of(annotation) != meta.Route { continue }
+            let entry = router.endpoint(annotation, handler)
+            router.check_providers(entry, self.providers)
+            router.add(routes, entry)
+        }
+        if routes.len() == self.routes.len() { meta.invalid("No route decorators on " + sig.name) }
+        self.routes = routes
+        self
+    }
+
+    ## Declare a route whose handler receives a Context directly.
+    fn route(
+        self,
+        method: String,
+        path: String,
+        handler: Unknown,
+        status: Number = 0,
+        errors: Vector<Number> = []
+    ) -> App {
+        router.add(
+            self.routes,
+            router.endpoint(route(method, path, status, errors), handler, raw: true)
+        )
+        self
+    }
+
+    fn get(self, path: String, handler: Unknown) -> App { self.route("GET", path, handler) }
+    fn post(self, path: String, handler: Unknown) -> App { self.route("POST", path, handler) }
+    fn put(self, path: String, handler: Unknown) -> App { self.route("PUT", path, handler) }
+    fn patch(self, path: String, handler: Unknown) -> App { self.route("PATCH", path, handler) }
+    fn delete(self, path: String, handler: Unknown) -> App { self.route("DELETE", path, handler) }
+
+    ## Register middleware in outermost-first order. Middleware receives (ctx, next).
+    fn use(self, middleware: Unknown) -> App {
+        if reflect.type_of(middleware) != Function { meta.invalid("Middleware must be a function") }
+        self.middleware.push(middleware)
+        self
+    }
+
+    ## Override the default generic 500 response. The callback receives (error, ctx).
+    fn on_error(self, handler: Unknown) -> App {
+        if reflect.type_of(handler) != Function { meta.invalid("Error handler must be a function") }
+        self.error_handler = handler
+        self
+    }
+
+    ## Enable or disable the default request log line.
+    fn logging(self, enabled: Bool = true) -> App {
+        self.request_logging = enabled
+        self
+    }
+
+    ## Set the directory that contains the application's templates.
+    fn views(self, root: String) -> App {
+        self.template_engine = templates.engine(root)
+        self
+    }
+
+    ## Set named templates from memory, including templates bundled in an executable.
+    fn view_sources(self, sources: Map<String, String>) -> App {
+        self.template_engine = templates.bundled(sources)
+        self
+    }
+
+    ## Render a template to a string without sending an HTTP response.
+    fn render(self, name: String, parameters: Map<String, Unknown> = [:]) -> String {
+        if self.template_engine == none {
+            meta.invalid("Configure templates with app.views() or app.view_sources()")
+        }
+        self.template_engine.render(name, parameters)
+    }
+
+    fn openapi(self) -> Map<String, Unknown> {
+        openapi.document(self.routes, self.title, self.version)
+    }
+
+    ## Expose the spec and Swagger UI through /openapi.json and /docs.
+    fn docs(self) -> App {
+        let routes = self.routes.copy()
+        router.add(
+            routes,
+            router.endpoint(
+                get("/openapi.json"),
+                fn(ctx) { http.Reply.json(self.openapi()) },
+                raw: true,
+                documented: false
+            )
+        )
+        router.add(
+            routes,
+            router.endpoint(
+                get("/docs"),
+                fn(ctx) { http.Reply.html(openapi.swagger()) },
+                raw: true,
+                documented: false
+            )
+        )
+        self.routes = routes
+        self
+    }
+
+    ## Handle a std:http request, including middleware and the error boundary.
+    fn handle(self, request: http.Request) -> http.Reply {
+        let ctx = Context { request: request, params: [:], state: [:] }
+        let middleware = self.middleware.copy()
+        let found = router.Match { entries: [], params: [:] }
+        let entry = none
+        let routing_error = none
+        try {
+            found = router.match_path(self.routes, request.path)
+            ctx.params = found.params
+            entry = router.select(found, request.method)
+        } catch {
+            e => { routing_error = e }
+        }
+
+        fn dispatch() -> http.Reply {
+            if routing_error != none { throw routing_error }
+            if entry != none {
+                return router.invoke(entry, ctx, self.providers, self.template_engine)
+            }
+            if found.entries.len() == 0 { return meta.error_reply(404, "Not Found") }
+            let allow = router.allowed(found)
+            if request.method == "OPTIONS" { return http.Reply.empty().set_header("Allow", allow) }
+            meta.error_reply(405, "Method Not Allowed").set_header("Allow", allow)
+        }
+
+        fn run(index: Number) -> http.Reply {
+            try {
+                if index == middleware.len() { return dispatch() }
+                let args: Vector<Unknown> = []
+                args.push(ctx)
+                args.push(fn() { run(index + 1) })
+                let reply = router.resolved(reflect.call(middleware[index], args))
+                if reflect.type_of(reply) != http.Reply {
+                    meta.invalid("Middleware must return a Reply")
+                }
+                reply
+            } catch {
+                e: meta.HttpError => { meta.error_reply(e.status, e.message) }
+                e => {
+                    if self.error_handler != none {
+                        let args: Vector<Unknown> = []
+                        args.push(e)
+                        args.push(ctx)
+                        let custom = try router.resolved(
+                            reflect.call(self.error_handler, args)
+                        ) else none
+                        if reflect.type_of(custom) == http.Reply { return custom }
+                    }
+                    meta.error_reply(500, "Internal Server Error")
+                }
+            }
+        }
+
+        let started = time.now()
+        let reply = run(0)
+        if self.request_logging {
+            print(
+                request.method,
+                request.target,
+                reply.status,
+                "" + ((time.now() - started) * 1000 // 1) + "ms"
+            )
+        }
+        reply
+    }
+
+    ## Listen through std:http, with its keyword options forwarded unchanged.
+    fn serve(self, port: Number, **options: Map<String, Unknown>) -> http.Server {
+        http.serve(port, fn(req: http.Request) -> http.Reply { self.handle(req) }, **options)
+    }
+}

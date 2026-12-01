@@ -1,0 +1,491 @@
+import http from "std:http"
+import json from "std:json"
+import reflect from "std:reflect"
+import url from "std:url"
+import meta from "./metadata"
+
+import responses from "./response"
+import templates from "./templates"
+import "./context"
+
+export struct Segment { text: String, dynamic: Bool }
+export struct Parameter { source: String, name: String, declaration: reflect.Param, required: Bool }
+export struct Endpoint {
+    method: String,
+    path: String,
+    segments: Vector<Segment>,
+    signature: reflect.Signature,
+    parameters: Vector<Parameter>,
+    handler: Unknown,
+    receiver: Unknown,
+    raw: Bool,
+    status: Number,
+    errors: Vector<Number>,
+    tags: Vector<String>,
+    guards: Vector<Unknown>,
+    interceptors: Vector<Unknown>,
+    documented: Bool,
+    template: String
+}
+
+export fn methods() -> Vector<String> {
+    ["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS", "TRACE"]
+}
+
+fn has_text(values: Vector<String>, item: String) -> Bool {
+    for let value in values {
+        if value == item { return true }
+    }
+    false
+}
+
+fn valid_name(name: String) -> Bool {
+    if name == "" { return false }
+    for let ch in name {
+        if !"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-".contains(ch) {
+            return false
+        }
+    }
+    true
+}
+
+export fn normalize(path: String) -> String {
+    if path.len() > 1 & path.ends_with("/") { return path[..-1] }
+    path
+}
+
+export fn join_path(prefix: String, path: String) -> String {
+    if prefix.contains("//") | path.contains("//") {
+        meta.invalid("Repeated slash in route " + prefix + path)
+    }
+    let base = normalize(prefix)
+    if base != "" & !base.starts_with("/") { meta.invalid("Invalid controller prefix " + prefix) }
+    if path != "" & !path.starts_with("/") { meta.invalid("Invalid route path " + path) }
+    normalize((if base == "/" { "" } else { base }) + (if path == "" { "/" } else { path }))
+}
+
+fn path_parts(path: String) -> Vector<String> {
+    if path == "/" { return [] }
+    path[1..].split("/")
+}
+
+fn segments_for(path: String) -> Vector<Segment> {
+    if !path.starts_with("/") | path.contains("?") | path.contains("#") {
+        meta.invalid("Invalid route path " + path)
+    }
+    let parts: Vector<Segment> = []
+    let names: Map<String, Bool> = [:]
+    for let part in path_parts(path) {
+        if part.starts_with("{") & part.ends_with("}") {
+            let name = part[1..-1]
+            if !valid_name(name) | names.has(name) {
+                meta.invalid("Invalid or repeated path parameter in " + path)
+            }
+            names[name] = true
+            parts.push(Segment { text: name, dynamic: true })
+        } else {
+            if part == "" | part.contains("{") | part.contains("}") {
+                meta.invalid("Invalid route segment in " + path)
+            }
+            for let ch in part {
+                if !"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-._~!$&'()*+,;=:@%".contains(
+                    ch
+                ) {
+                    meta.invalid("Invalid route segment in " + path)
+                }
+            }
+            let decoded = try url.decode(part) else meta.invalid("Invalid path encoding in " + path)
+            if decoded == "." | decoded == ".." {
+                meta.invalid("Dot segments are invalid in " + path)
+            }
+            parts.push(Segment { text: decoded, dynamic: false })
+        }
+    }
+    parts
+}
+
+fn bindings(sig: reflect.Signature, segments: Vector<Segment>, receiver: Unknown) -> Vector<
+    Parameter
+> {
+    let parameters: Vector<Parameter> = []
+    let path_names: Map<String, Bool> = [:]
+    let used: Map<String, Bool> = [:]
+    for let segment in segments {
+        if segment.dynamic { path_names[segment.text] = true }
+    }
+    if sig.rest != none | sig.kwrest != none {
+        meta.invalid("Decorated routes cannot use rest parameters: " + sig.name)
+    }
+    for let param, let index in sig.params {
+        if receiver != none & index == 0 { continue }
+        let source = "provider"
+        let name = param.name
+        let bound = false
+        for let decorator in param.decorators {
+            if reflect.type_of(decorator) != meta.Binding { continue }
+            if bound { meta.invalid("Multiple bindings for " + sig.name + "." + param.name) }
+            bound = true
+            source = decorator.source
+            if decorator.name != "" { name = decorator.name }
+        }
+        let kind = meta.named(param.type)
+        if !bound {
+            if kind == Context { source = "context" }
+            if kind == http.Request { source = "request" }
+            if source == "provider" & kind == none & !param.has_default {
+                meta.invalid("Provide a type or request binding for " + sig.name + "." + param.name)
+            }
+        }
+        if source == "header" {
+            name = name.to_lower()
+            for let ch in name {
+                if !"abcdefghijklmnopqrstuvwxyz0123456789!#$%&'*+-.^_`|~".contains(ch) {
+                    meta.invalid("Invalid header name " + name)
+                }
+            }
+        }
+        if source == "path" {
+            if !path_names.has(name) {
+                meta.invalid("Unknown path parameter " + name + " in " + sig.name)
+            }
+            path_names[name] = false
+        }
+        if source == "path" | source == "query" | source == "header" {
+            let text_kind = if kind == Option {
+                meta.named(meta.optional_value(param.type))
+            } else {
+                kind
+            }
+            if text_kind != none & text_kind != String & text_kind != Number & text_kind != Bool {
+                meta.invalid("Expected a text binding type for " + sig.name + "." + param.name)
+            }
+        }
+        if source == "path" | source == "query" | source == "header" | source == "body" {
+            let key = if source == "body" { source } else { source + ":" + name }
+            if used.has(key) { meta.invalid("Repeated " + source + " binding in " + sig.name) }
+            used[key] = true
+        }
+        parameters.push(
+            Parameter {
+                source: source,
+                name: name,
+                declaration: param,
+                required: source == "path" | (!param.has_default & kind != Option)
+            }
+        )
+    }
+    for let name in path_names {
+        if path_names[name] {
+            meta.invalid("Missing @path binding for " + name + " in " + sig.name)
+        }
+    }
+    parameters
+}
+
+export fn endpoint(
+    route: meta.Route,
+    handler: Unknown,
+    receiver: Unknown = none,
+    raw: Bool = false,
+    tags: Vector<String> = [],
+    documented: Bool = true,
+    controller_decorators: Vector<Unknown> = []
+) -> Endpoint {
+    if !has_text(methods(), route.method) {
+        meta.invalid("Unsupported route method " + route.method)
+    }
+    if route.status != 0 {
+        if route.status < 200 | route.status > 399 | route.status != route.status // 1 {
+            meta.invalid("Route status must be a whole number between 200 and 399")
+        }
+    }
+    for let status in route.errors { meta.problem(status, "") }
+    if reflect.type_of(handler) != Function { meta.invalid("Route handler must be a function") }
+    if route.path.contains("//") { meta.invalid("Repeated slash in route " + route.path) }
+    let path = normalize(route.path)
+    let segments = segments_for(path)
+    let signature = reflect.signature(handler)
+    let parameters = if raw { [] } else { bindings(signature, segments, receiver) }
+    let guards: Vector<Unknown> = []
+    let interceptors: Vector<Unknown> = []
+    for let decorators in [controller_decorators, signature.decorators] {
+        for let decorator in decorators {
+            if reflect.type_of(decorator) == meta.Guard { guards.push(decorator.check) }
+            if reflect.type_of(decorator) == meta.Interceptor {
+                interceptors.push(decorator.around)
+            }
+        }
+    }
+    let template = ""
+    for let decorator in signature.decorators {
+        if reflect.type_of(decorator) != meta.Render { continue }
+        if template != "" { meta.invalid("Multiple templates declared on " + signature.name) }
+        template = decorator.name
+        if template == "" { meta.invalid("Template name is required on " + signature.name) }
+    }
+    let status = route.status
+    if status == 0 {
+        status = if meta.named(meta.response_type(signature.returns)) == None {
+            204
+        } elif route.method == "POST" {
+            201
+        } else {
+            200
+        }
+    }
+    Endpoint {
+        method: route.method,
+        path: path,
+        segments: segments,
+        signature: signature,
+        parameters: parameters,
+        handler: handler,
+        receiver: receiver,
+        raw: raw,
+        status: status,
+        errors: route.errors.copy(),
+        tags: tags.copy(),
+        guards: guards,
+        interceptors: interceptors,
+        documented: documented,
+        template: template
+    }
+}
+
+# Equal shapes share one OpenAPI path item. Reject alternate names and
+# alternate spellings of the same literal path.
+fn compare_shape(a: Endpoint, b: Endpoint) -> Bool {
+    if a.segments.len() != b.segments.len() { return false }
+    for let part, let i in a.segments {
+        let other = b.segments[i]
+        if part.dynamic != other.dynamic { return false }
+        if !part.dynamic & part.text != other.text { return false }
+    }
+    true
+}
+
+export fn add(routes: Vector<Endpoint>, entry: Endpoint) {
+    for let other in routes {
+        if !compare_shape(other, entry) { continue }
+        if other.path != entry.path | other.method == entry.method {
+            meta.invalid("Conflicting route " + entry.method + " " + entry.path)
+        }
+    }
+    routes.push(entry)
+}
+
+fn captures(entry: Endpoint, parts: Vector<String>) -> Unknown {
+    if entry.segments.len() != parts.len() { return none }
+    let params: Map<String, String> = [:]
+    for let part, let i in entry.segments {
+        if part.dynamic {
+            if parts[i] == "" { return none }
+            params[part.text] = parts[i]
+        } elif part.text != parts[i] {
+            return none
+        }
+    }
+    params
+}
+
+fn more_specific(a: Endpoint, b: Endpoint) -> Bool {
+    for let part, let i in a.segments {
+        if part.dynamic != b.segments[i].dynamic { return !part.dynamic }
+    }
+    false
+}
+
+export struct Match { entries: Vector<Endpoint>, params: Map<String, String> }
+
+export fn match_path(routes: Vector<Endpoint>, path: String) -> Match {
+    let entries: Vector<Endpoint> = []
+    let params: Map<String, String> = [:]
+    if !path.starts_with("/") { return Match { entries: entries, params: params } }
+    let parts: Vector<String> = []
+    for let part in path_parts(normalize(path)) {
+        let decoded = try url.decode(part) else {
+            throw meta.problem(400, "Invalid URL path encoding")
+        }
+        parts.push(decoded)
+    }
+    for let entry in routes {
+        let found = captures(entry, parts)
+        if found == none { continue }
+        if entries.len() == 0 {
+            entries.push(entry)
+            params = found
+        } elif more_specific(entry, entries[0]) {
+            entries = [entry]
+            params = found
+        } elif entry.path == entries[0].path {
+            entries.push(entry)
+        }
+    }
+    Match { entries: entries, params: params }
+}
+
+export fn select(found: Match, method: String) -> Unknown {
+    let fallback = none
+    for let entry in found.entries {
+        if entry.method == method { return entry }
+        if method == "HEAD" & entry.method == "GET" { fallback = entry }
+    }
+    fallback
+}
+
+export fn allowed(found: Match) -> String {
+    let allowed: Map<String, Bool> = ["OPTIONS": true]
+    for let entry in found.entries {
+        allowed[entry.method] = true
+        if entry.method == "GET" { allowed["HEAD"] = true }
+    }
+    let ordered: Vector<String> = []
+    for let method in methods() {
+        if allowed.has(method) { ordered.push(method) }
+    }
+    ordered.join(", ")
+}
+
+fn text_value(value: String, ref: reflect.TypeRef, name: String) -> Unknown {
+    let kind = meta.named(ref)
+    if kind == Option { return some(text_value(value, meta.optional_value(ref), name)) }
+    if kind == Number {
+        let number = value.parse_number()
+        if number == none { throw meta.problem(400, name + " must be a number") }
+        return number
+    }
+    if kind == Bool {
+        if value == "true" { return true }
+        if value == "false" { return false }
+        throw meta.problem(400, name + " must be true or false")
+    }
+    value
+}
+
+fn body_value(request: http.Request, ref: reflect.TypeRef) -> Unknown {
+    let media = request.content_type()
+    if media != "application/json" {
+        if !media.starts_with("application/") | !media.ends_with("+json") {
+            throw meta.problem(415, "Expected a JSON request body")
+        }
+    }
+    let text = request.body.to_text()
+    if text == none { throw meta.problem(400, "Request body must be valid UTF-8") }
+    try { json.decode_ref(ref, json.parse(text.unwrap())) } catch {
+        e: json.JsonError => { throw meta.problem(400, e.message()) }
+    }
+}
+
+fn provider_for(providers: Vector<Unknown>, kind: Unknown) -> Option<Unknown> {
+    for let value in providers {
+        if reflect.type_of(value) == kind { return some(value) }
+    }
+    none
+}
+
+export fn check_providers(entry: Endpoint, providers: Vector<Unknown>) {
+    for let param in entry.parameters {
+        if param.source == "provider" & !param.declaration.has_default {
+            if provider_for(providers, meta.named(param.declaration.type)) == none {
+                meta.invalid("No provider for " + entry.signature.name + "." + param.name)
+            }
+        }
+    }
+}
+
+fn arguments(entry: Endpoint, ctx: Context, providers: Vector<Unknown>) -> Map<String, Unknown> {
+    let args: Map<String, Unknown> = [:]
+    for let param in entry.parameters {
+        let source = param.source
+        let decl = param.declaration
+        let value = none
+        if source == "provider" {
+            let provider = provider_for(providers, meta.named(decl.type))
+            if provider != none { args[decl.name] = provider.unwrap() }
+            continue
+        } elif source == "context" {
+            args[decl.name] = ctx
+            continue
+        } elif source == "request" {
+            args[decl.name] = ctx.request
+            continue
+        } elif source == "body" {
+            if ctx.request.body.len() > 0 {
+                args[decl.name] = body_value(ctx.request, decl.type)
+                continue
+            }
+        } elif source == "path" {
+            value = ctx.params[param.name]
+        } elif source == "header" {
+            value = ctx.request.header(param.name)
+        } else {
+            value = try { ctx.request.query_param(param.name) } catch {
+                e: http.HttpError => { throw meta.problem(400, e.description) }
+            }
+        }
+        if value != none {
+            args[decl.name] = text_value(value, decl.type, param.name)
+        } elif param.required {
+            throw meta.problem(400, "Missing " + source + " " + param.name)
+        } elif !decl.has_default {
+            args[decl.name] = none
+        }
+    }
+    args
+}
+
+export fn resolved(value: Unknown) -> Unknown {
+    if reflect.type_of(value) == Promise { return value.await }
+    value
+}
+
+export fn invoke(
+    entry: Endpoint,
+    ctx: Context,
+    providers: Vector<Unknown>,
+    engine: Unknown
+) -> http.Reply {
+    for let guard in entry.guards {
+        if resolved(reflect.call(guard, [ctx])) != true { throw meta.problem(403, "Forbidden") }
+    }
+
+    fn handler() -> http.Reply {
+        let result = if entry.raw {
+            resolved(reflect.call(entry.handler, [ctx]))
+        } else {
+            let positional = if entry.receiver == none { [] } else { [entry.receiver] }
+            resolved(reflect.call(entry.handler, positional, arguments(entry, ctx, providers)))
+        }
+        if reflect.type_of(result) == http.Reply { return result }
+        let returns = meta.named(meta.response_type(entry.signature.returns))
+        if returns == None | entry.status == 204 | entry.status == 205 | entry.status == 304 {
+            return http.Reply.empty(status: entry.status)
+        }
+        let page = if reflect.type_of(result) == templates.View {
+            result
+        } elif entry.template != "" {
+            if reflect.type_of(result) != Map {
+                meta.invalid("A template route must return a parameter map")
+            }
+            templates.View { name: entry.template, parameters: result, status: 0 }
+        } else {
+            return responses.json(result, status: entry.status)
+        }
+        let status = if page.status == 0 { entry.status } else { page.status }
+        if status == 204 | status == 205 | status == 304 { return http.Reply.empty(status: status) }
+        if engine == none {
+            meta.invalid("Configure templates with app.views() or app.view_sources()")
+        }
+        http.Reply.html(engine.render(page.name, page.parameters), status: status)
+    }
+
+    fn intercept(index: Number) -> http.Reply {
+        if index == entry.interceptors.len() { return handler() }
+        let args: Vector<Unknown> = []
+        args.push(ctx)
+        args.push(fn() { intercept(index + 1) })
+        resolved(reflect.call(entry.interceptors[index], args))
+    }
+
+    intercept(0)
+}

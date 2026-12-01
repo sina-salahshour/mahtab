@@ -1,0 +1,75 @@
+import "std:test"
+import http from "std:http"
+import json from "std:json"
+import mahtab from "./lib"
+
+struct Profile {
+    @mahtab.rename("displayName") name: String,
+    @mahtab.hide() private_note: String
+}
+
+enum Outcome { Inactive, Result { account: Profile } }
+struct Payload { items: Vector<Outcome>, extra: Unknown }
+struct HiddenCallable { ok: Bool, @mahtab.hide() secret: Unknown }
+struct Duplicate { @mahtab.rename("b") a: String, b: String }
+
+@mahtab.post("/profile")
+fn update_profile(@mahtab.body() input: Profile) -> Profile { input }
+
+@mahtab.get("/payload")
+fn get_payload() -> Payload {
+    let profile = Profile { name: "Mah", private_note: "internal" }
+    Payload {
+        items: [Outcome.Inactive, Outcome.Result { account: profile }],
+        extra: ["nested": profile]
+    }
+}
+
+test "response decorators project nested values, enums, options and unknown fields" {
+    let item = Profile { name: "Moon", private_note: "internal" }
+    let reply = mahtab.json(["items": [some(item)]])
+    let output = json.parse(reply.body)
+    assert_eq(output["items"][0]["displayName"], "Moon")
+    assert(!output["items"][0].has("name"))
+    assert(!output["items"][0].has("private_note"))
+    assert_eq(mahtab.json(HiddenCallable { ok: true, secret: fn() { } }).body, "{\"ok\":true}")
+    assert_throws(fn() { mahtab.json(Duplicate { a: "one", b: "two" }) })
+    let cyclic: Vector<Unknown> = []
+    cyclic.push(cyclic)
+    assert_throws(fn() { mahtab.json(cyclic) })
+}
+
+test "response decorators leave request binding intact and project OpenAPI schemas" {
+    let api = mahtab.app().mount_handler(update_profile).mount_handler(get_payload)
+    let request = http.Request {
+        method: "POST",
+        target: "/profile",
+        path: "/profile",
+        query: none,
+        version: "HTTP/1.1",
+        headers: [["content-type", "application/json"]],
+        body: "{\"name\":\"Mah\",\"private_note\":\"sensitive\"}".to_bytes(),
+        peer_host: "127.0.0.1",
+        peer_port: 12345,
+        tls: false
+    }
+    let reply = api.handle(request)
+    assert_eq(reply.status, 201)
+    let output = json.parse(reply.body)
+    assert_eq(output["displayName"], "Mah")
+    assert(!output.has("private_note"))
+    let spec = api.openapi()
+    let schemas = spec["components"]["schemas"]
+    assert(schemas["Profile"]["properties"].has("private_note"))
+    assert(schemas["Profile"]["properties"].has("name"))
+    let projected = schemas["ProfileResponse"]
+    assert(!projected["properties"].has("private_note"))
+    assert_eq(projected["required"][0], "displayName")
+    assert_eq(schemas["Outcome"]["oneOf"][1]["properties"]["Result"]["required"][0], "account")
+    request.method = "GET"
+    request.path = "/payload"
+    let payload = json.parse(api.handle(request).body)
+    assert_eq(payload["items"][0], "Inactive")
+    assert_eq(payload["items"][1]["Result"]["account"]["displayName"], "Mah")
+    assert(!payload["extra"]["nested"].has("private_note"))
+}

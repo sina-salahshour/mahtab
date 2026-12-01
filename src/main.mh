@@ -1,0 +1,23 @@
+import json from "std:json"
+import process from "std:process"
+import demo from "./demo"
+
+fn start() {
+    let api = demo.make_app()
+    if process.args()[0] == "--openapi" {
+        print(json.stringify(api.openapi(), indent: 2))
+    } else {
+        let host = process.env_get("HOST").unwrap_or("127.0.0.1")
+        let port = process.env_get("PORT").unwrap_or("3000").to_number()
+        let server = api.serve(port, host: host)
+        print("Notes API on " + server.url() + " (docs at " + server.url("/docs") + ")")
+        server.wait()
+    }
+}
+
+try { start() } catch {
+    e => {
+        print("Mahtab: " + e.message())
+        process.exit(1)
+    }
+}

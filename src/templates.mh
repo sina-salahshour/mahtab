@@ -1,0 +1,294 @@
+import fs from "std:fs"
+import path from "std:path"
+import process from "std:process"
+import reflect from "std:reflect"
+
+export struct TemplateError { file: String, reason: String }
+
+impl Error for TemplateError {
+    fn message(self) -> String { self.file + ": " + self.reason }
+}
+
+export struct View { name: String, parameters: Map<String, Unknown>, status: Number }
+export struct Engine { root: String, sources: Map<String, String> }
+
+struct Token { kind: String, text: String }
+struct Node {
+    kind: String,
+    text: String,
+    variable: String,
+    children: Vector<Node>,
+    alternate: Vector<Node>
+}
+struct Parser { file: String, tokens: Vector<Token>, cursor: Number }
+struct Renderer { engine: Engine, cache: Map<String, Vector<Node>>, stack: Vector<String> }
+
+fn invalid(file: String, reason: String) -> Never {
+    throw TemplateError { file: file, reason: reason }
+}
+
+fn letter(ch: String) -> Bool {
+    "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ_".contains(ch)
+}
+
+fn identifier(name: String) -> Bool {
+    if name == "" { return false }
+    if !letter(name[0]) { return false }
+    for let ch in name {
+        if !letter(ch) & !"0123456789".contains(ch) { return false }
+    }
+    true
+}
+
+fn require_expression(file: String, expr: String) {
+    for let part in expr.split(".") {
+        if !identifier(part) { invalid(file, "Invalid parameter path '" + expr + "'") }
+    }
+}
+
+fn require_file(file: String, name: String) {
+    if !name.ends_with(".html") { invalid(file, "Expected a relative .html template name") }
+    for let part in name.split("/") {
+        if part == "" | part.starts_with(".") {
+            invalid(file, "Invalid template name '" + name + "'")
+        }
+        for let ch in part {
+            if !letter(ch) & !"0123456789.-".contains(ch) {
+                invalid(file, "Invalid template name '" + name + "'")
+            }
+        }
+    }
+}
+
+fn tokenize(file: String, source: String) -> Vector<Token> {
+    let output: Vector<Token> = []
+    let remaining = source
+    while remaining != "" {
+        let found = remaining.index_of("{")
+        if found == none {
+            output.push(Token { kind: "text", text: remaining })
+            break
+        }
+        let offset = found.unwrap()
+        let opener = remaining[offset..offset + 2]
+        let close = if opener == "{{" {
+            "}}"
+        } elif opener == "{%" {
+            "%}"
+        } elif opener == "{#" {
+            "#}"
+        } else {
+            ""
+        }
+        if close == "" {
+            output.push(Token { kind: "text", text: remaining[..offset + 1] })
+            remaining = remaining[offset + 1..]
+            continue
+        }
+        if offset > 0 { output.push(Token { kind: "text", text: remaining[..offset] }) }
+        remaining = remaining[offset + 2..]
+        let ending = remaining.index_of(close)
+        if ending == none { invalid(file, "Unclosed " + opener + " tag") }
+        let end = ending.unwrap()
+        if opener != "{#" {
+            output.push(Token { kind: opener, text: remaining[..end].trim() })
+        }
+        remaining = remaining[end + 2..]
+    }
+    output
+}
+
+fn leaf(kind: String, text: String) -> Node {
+    Node { kind: kind, text: text, variable: "", children: [], alternate: [] }
+}
+
+impl Parser {
+    fn block(self, depth: Number = 0, terminator: String = "") -> Vector<Node> {
+        if depth > 64 { invalid(self.file, "Too many nested template blocks") }
+        let nodes: Vector<Node> = []
+        while self.cursor < self.tokens.len() {
+            let token = self.tokens[self.cursor]
+            if token.kind == "text" {
+                nodes.push(leaf("text", token.text))
+            } elif token.kind == "{{" {
+                require_expression(self.file, token.text)
+                nodes.push(leaf("value", token.text))
+            } else {
+                if terminator != "" & (token.text == terminator | token.text == "else") {
+                    return nodes
+                }
+                let parts = token.text.split()
+                let command = parts[0]
+                if command == "include" {
+                    if parts.len() != 2 { invalid(self.file, "Use include \"name.html\"") }
+                    let name = parts[1]
+                    if !name.starts_with("\"") | !name.ends_with("\"") {
+                        invalid(self.file, "An include needs a quoted file name")
+                    }
+                    let file = name[1..-1]
+                    require_file(self.file, file)
+                    nodes.push(leaf("include", file))
+                } elif command == "if" | command == "for" {
+                    nodes.push(self.branch(parts, depth))
+                } else {
+                    invalid(self.file, "Unexpected tag '" + token.text + "'")
+                }
+            }
+            self.cursor = self.cursor + 1
+        }
+        if terminator != "" { invalid(self.file, "Missing " + terminator) }
+        nodes
+    }
+
+    fn branch(self, parts: Vector<String>, depth: Number) -> Node {
+        let command = parts[0]
+        let expression = ""
+        let variable = ""
+        if command == "if" {
+            if parts.len() != 2 { invalid(self.file, "Use if parameter") }
+            expression = parts[1]
+        } else {
+            if parts.len() != 4 { invalid(self.file, "Use for item in parameter") }
+            if parts[2] != "in" | !identifier(parts[1]) {
+                invalid(self.file, "Use for item in parameter")
+            }
+            variable = parts[1]
+            expression = parts[3]
+        }
+        require_expression(self.file, expression)
+        let end = "end" + command
+        self.cursor = self.cursor + 1
+        let children = self.block(depth + 1, end)
+        let alternate: Vector<Node> = []
+        if self.tokens[self.cursor].text == "else" {
+            self.cursor = self.cursor + 1
+            alternate = self.block(depth + 1, end)
+            if self.tokens[self.cursor].text != end {
+                invalid(self.file, "Repeated else in " + command)
+            }
+        }
+        Node {
+            kind: command,
+            text: expression,
+            variable: variable,
+            children: children,
+            alternate: alternate
+        }
+    }
+}
+
+fn unwrap(value: Unknown) -> Unknown {
+    match value {
+        some(item) => { unwrap(item) }
+        _ => { value }
+    }
+}
+
+fn lookup(parameters: Map<String, Unknown>, expression: String) -> Unknown {
+    let value: Unknown = parameters
+    for let name in expression.split(".") {
+        value = unwrap(value)
+        if reflect.type_of(value) != Map { return none }
+        value = value[name]
+    }
+    unwrap(value)
+}
+
+fn truthy(value: Unknown) -> Bool {
+    let kind = reflect.type_of(value)
+    if kind == Vector | kind == Map { return value.len() > 0 }
+    !!value
+}
+
+fn escape(file: String, value: Unknown) -> String {
+    if value == none { return "" }
+    let kind = reflect.type_of(value)
+    if kind != String & kind != Number & kind != Bool {
+        invalid(file, "Interpolation expects text, a number or a boolean")
+    }
+    let text = "" + value
+    text.replace_all("&", "&amp;").replace_all("<", "&lt;").replace_all(">", "&gt;").replace_all(
+        "\"",
+        "&quot;"
+    ).replace_all("'", "&#39;")
+}
+
+impl Renderer {
+    fn visit(self, nodes: Vector<Node>, parameters: Map<String, Unknown>, out: Vector<String>) {
+        let file = self.stack[-1]
+        for let node in nodes {
+            if node.kind == "text" {
+                out.push(node.text)
+            } elif node.kind == "include" {
+                self.file(node.text, parameters, out)
+            } elif node.kind == "value" {
+                out.push(escape(file, lookup(parameters, node.text)))
+            } elif node.kind == "if" {
+                let branch = if truthy(lookup(parameters, node.text)) {
+                    node.children
+                } else {
+                    node.alternate
+                }
+                self.visit(branch, parameters, out)
+            } else {
+                let items = lookup(parameters, node.text)
+                if items != none {
+                    if reflect.type_of(items) != Vector {
+                        invalid(file, "Loop expects a vector for '" + node.text + "'")
+                    }
+                    if items.len() > 0 {
+                        let scope = parameters.copy()
+                        for let item in items {
+                            scope[node.variable] = item
+                            self.visit(node.children, scope, out)
+                        }
+                        continue
+                    }
+                }
+                self.visit(node.alternate, parameters, out)
+            }
+        }
+    }
+
+    fn file(self, name: String, parameters: Map<String, Unknown>, out: Vector<String>) {
+        require_file(name, name)
+        for let prior in self.stack {
+            if prior == name { invalid(name, "A template includes itself") }
+        }
+        if self.stack.len() >= 32 { invalid(name, "Too many nested template includes") }
+        if !self.cache.has(name) {
+            let source = ""
+            if self.engine.sources.has(name) {
+                source = self.engine.sources[name]
+            } elif self.engine.root != "" {
+                source = try { fs.read_text(path.join(self.engine.root, name)) } catch {
+                    e: fs.FsError => { invalid(name, e.description) }
+                }
+            } else {
+                invalid(name, "Template was not bundled")
+            }
+            let parser = Parser { file: name, tokens: tokenize(name, source), cursor: 0 }
+            self.cache[name] = parser.block()
+        }
+        self.stack.push(name)
+        defer self.stack.pop()
+        self.visit(self.cache[name], parameters, out)
+    }
+}
+
+export fn engine(root: String) -> Engine {
+    Engine { root: path.join(process.cwd(), root), sources: [:] }
+}
+
+export fn bundled(sources: Map<String, String>) -> Engine {
+    Engine { root: "", sources: sources.copy() }
+}
+
+impl Engine {
+    fn render(self, name: String, parameters: Map<String, Unknown> = [:]) -> String {
+        let renderer = Renderer { engine: self, cache: [:], stack: [] }
+        let output: Vector<String> = []
+        renderer.file(name, parameters, output)
+        output.join()
+    }
+}

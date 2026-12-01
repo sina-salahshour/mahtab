@@ -1,0 +1,8 @@
+import http from "std:http"
+
+## Request data shared by a route and its middleware.
+export struct Context {
+    request: http.Request,
+    params: Map<String, String>,
+    state: Map<String, Unknown>
+}

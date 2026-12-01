@@ -1,0 +1,57 @@
+import http from "std:http"
+import mahtab from "./lib"
+
+## A saved note.
+struct Note { id: Number, text: String }
+
+fn trim(value: String) -> String { value.trim() }
+
+struct NewNote {
+    ## The text to save.
+    @mahtab.example("Learn Mah") @mahtab.min_length(1) @mahtab.max_length(120) @mahtab.pipe(
+        trim
+    ) text: String
+}
+
+struct NoteStore { notes: Map<Number, Note>, next_id: Number }
+
+@mahtab.controller("/notes", tags: ["notes"])
+struct NotesController { }
+
+impl NotesController {
+    ## List all saved notes.
+    @mahtab.get()
+    fn list(self, store: NoteStore) -> Vector<Note> { store.notes.values() }
+
+    ## Read a note by ID.
+    @mahtab.get("/{id}", errors: [404])
+    fn read(self, store: NoteStore, @mahtab.path() id: Number) -> Note {
+        let note = store.notes[id]
+        if note == none { throw mahtab.error(404, "Note " + id + " was not found") }
+        note
+    }
+
+    ## Create a note.
+    @mahtab.post()
+    fn create(self, store: NoteStore, @mahtab.body() input: NewNote) -> Note {
+        let note = Note { id: store.next_id, text: input.text }
+        store.next_id = store.next_id + 1
+        store.notes[note.id] = note
+        note
+    }
+
+    ## Delete a note.
+    @mahtab.delete("/{id}", errors: [404])
+    fn remove(self, store: NoteStore, @mahtab.path() id: Number) -> None {
+        if store.notes.remove(id) == none {
+            throw mahtab.error(404, "Note " + id + " was not found")
+        }
+        none
+    }
+}
+
+export fn make_app() -> mahtab.App {
+    mahtab.app("Notes API").provide(NoteStore { notes: [:], next_id: 1 }).mount(
+        NotesController { }
+    ).get("/health", fn(ctx) -> http.Reply { http.Reply.json(["ok": true]) }).docs()
+}
